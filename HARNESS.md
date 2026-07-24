@@ -87,6 +87,7 @@ multi-antigravity-orchestrator-repo/
 - 写一个 schema-v3 `PLAN.json` 和每个 Worker 的独立 Markdown 契约。
 - 保持一次 `run_multi_antigravity.ps1` 阻塞调用及其原生等待句柄直到终态。
 - 根据聚合 `result_status` 决定完成、定向重试或报告外部阻塞。
+- 聚合成功后只读取 Worker handoff、`change-manifest.json` 和实际变更差异；只有三者或根质量门互相矛盾时才展开读取完整文件。根质量门由 Codex 统一执行一次。
 
 ### 6.2 Supervisor 职责
 
@@ -95,14 +96,18 @@ multi-antigravity-orchestrator-repo/
 - 无依赖且写入范围不重叠的 Worker 可并发，最大并发数为 3。
 - Acceptor 必须等待所有被覆盖的 Implementer 成功后才能启动。它可以写入一个独立登记且不与实现模块重叠的验收模块，但不得修改或修复 Implementer 所有的产品代码。
 - 每次运行使用唯一 run ID 和独立 handoff 目录，不读取旧 run 的结果。
+- Windows Host 模式必须在创建 run 目录前逐条比对 Worker 合同命令与精确 `command(...)` allow 规则；任何缺失都禁止启动 Worker。
+- 运行结束后写独立 `change-manifest.json`，记录每个产品改动的状态、前后哈希、报告 Worker 和违规原因；聚合终态只保留摘要与清单路径。
 
 ### 6.3 Worker 职责
 
 - 读取根约束、所属模块约束和自己的任务契约。
 - 只修改声明的 `write_scope`。
 - 自行运行契约中要求的测试和可视化检查。
+- Worker 契约必须含唯一 `## Verification` 标题；该小节内必须恰好有一个 `powershell` fenced block，允许代码块外存在说明文字。每个代码块非空行是一条完整命令；禁止续行、分号串联和动态环境变量。
 - 写入独立 `result.json` 与 `report.md` 后退出。
 - Supervisor Prompt 必须逐字段说明 `constraint_updates` 的对象键为 `path`、`summary`、`reason`，并强调 `changed_files` 与 `constraint_updates` 只报告当前 run 实际发生的净变化，不得重复报告旧 run 已存在的文件。
+- `checks` 必须是对象数组，每项严格包含 `command`、`exit_code`、`result`、`declared`；成功 Worker 必须覆盖合同中全部验证命令，且不得报告合同外命令。
 
 ## 7. 唯一计划协议
 
@@ -128,7 +133,7 @@ multi-antigravity-orchestrator-repo/
 - `module_ids`
 - `timeout_minutes`
 
-禁止加入 `required_command_permissions`、`supervisor_checks`、Hook 策略或任意可执行命令字段。确定性测试写在 Worker 契约和项目根 `AGENTS.md` 中，由 Worker 执行，Codex 在聚合成功后可按根约束复验。
+禁止加入 `required_command_permissions`、`supervisor_checks`、Hook 策略或任意可执行命令字段。确定性测试只写在 Worker Markdown 契约的固定 `Verification` 代码块和项目根 `AGENTS.md` 中，由 Worker 执行。计划校验器只把命令解析为内存中的 `resolved_verification_commands` 用于预检和 handoff 审计，Runner 永不执行解析出的命令。
 
 ## 8. 项目长期维护
 
@@ -147,6 +152,7 @@ multi-antigravity-orchestrator-repo/
 - Runner 默认使用 Antigravity 官方参数 `--sandbox`、`--mode accept-edits`、`--add-dir`，以及用户显式提供时的 `--project`。
 - Windows 上若真实 CLI 已反复证明 `--sandbox` 只能通过 `escalate_admin()` 继续，且用户明确授权修改执行策略，调用者可显式传入 `-AllowWindowsHostCommands`。该模式只省略 `--sandbox`，不得自动修改任何权限配置。
 - Windows Host 模式启动前必须读取实际 Antigravity CLI 设置并 fail-closed：拒绝 `command(*)`、等效全命令正则 `command(.*)`、任何 `unsandboxed(...)`、任何 `escalate_admin(...)` 和 `toolPermission: always-proceed`；至少存在一个窄范围 `command(...)` allow 规则。
+- Host 预检必须要求每条 `resolved_verification_commands` 都有逐字相同的 `command(<exact text>)` allow 规则；路径分隔符、参数顺序、空格和引号均不得自动归一化。缺失时使用 `contract-command-permission-missing` 诊断并在创建 run 目录前停止。
 - Windows Host 模式下 Worker 只能执行任务契约中逐字列出的验证命令。Windows 契约和权限规则统一采用 CLI 实际申请的 PowerShell 形式（例如 `.\venv\Scripts\python.exe`），不得依赖 `/` 与 `\` 自动等价，也不得引入命令正则来掩盖不一致。
 - Host 权限失败的真实回归必须记录“契约命令、Worker 实际命令、未命中的规则”三项证据；确认只是路径分隔符差异后，先把契约与精确 allow 规则统一，再启动新 run，不得用猜测增加通用 shell 权限。
 - Headless 权限不足属于外部环境阻塞：安全终止、返回紧凑诊断，不自动重试，不把它改造成新的权限子系统。
@@ -164,6 +170,7 @@ multi-antigravity-orchestrator-repo/
 - `run_multi_antigravity.ps1` 目标不超过 900 行。
 - `run_one_antigravity_worker.ps1` 目标不超过 350 行。
 - 主 Runner 不实现 Hook、权限编辑、Project 发现、schema 迁移或后台生命周期。
+- 主 Runner 不执行 Worker 合同命令，不读取 Antigravity 私有会话数据库，不实现进程级命令代理。
 - `SKILL.md` 只保留触发条件、核心流程和引用导航，目标不超过 180 行。
 - 新项目的根/模块约束使用 `assets/` 中的中文模板；PowerShell 脚本不得内嵌大段中文模板文本。
 - 同一规则只在一个权威文档中定义；其他文档只引用，不复制大段内容。
@@ -183,8 +190,13 @@ multi-antigravity-orchestrator-repo/
 
 - Fake Worker 验证：并发 DAG、依赖跳过、超时、唯一 run、handoff 大小、契约不可变、写入范围和约束更新。
 - 非法 `constraint_updates` 键名或重复报告未在当前 run 改动的约束必须阻塞成功。
+- 合同缺失/重复 Verification block、多行续写、分号串联或动态环境变量必须在计划校验阶段失败。
+- Host 模式必须覆盖合同命令未授权、`/` 与 `\` 不一致、部分命令授权和安全诊断；前三种均不得创建 run 目录或启动 Worker。
+- `checks` 缺字段、合同命令覆盖不全、合同外命令或成功命令非零退出码必须令 Worker 失败并跳过依赖项。
+- `change-manifest.json` 必须记录 added/modified/deleted、前后 SHA-256、报告 Worker 和未报告违规；聚合终态只引用该清单。
 - 单 Worker Runner 测试：阻塞等待、心跳、stdout/stderr 隔离、进程退出和缺失 handoff。
 - Windows 执行策略测试：默认参数包含 `--sandbox`；显式 Host 模式省略 `--sandbox` 并写入聚合终态；Windows 精确命令规则可通过预检；`command(*)`、`command(.*)` 和其他危险权限设置必须在创建 run 前被拒绝。
+- 初始化器默认 `allowed_roots` 必须与治理文档一致，只包含 `src/`、`tests/`、`docs/`；额外产品根由项目显式维护。
 - 测试文件按职责归并为两套，不按历史版本或单次故障继续增加测试脚本。
 
 ### 12.3 真实验收
@@ -194,6 +206,7 @@ multi-antigravity-orchestrator-repo/
 3. 三个 Worker 都必须返回有效 handoff，聚合为 `success`，项目质量门全部通过，无残留 Worker 进程。
 4. 若真实客户端返回权限不足，结论必须是外部配置阻塞；不得继续修改 Skill 绕过权限。
 5. Windows Host 模式只在默认沙箱已产生可复现 `escalate_admin()` 阻塞且用户明确授权后进行一次新 run；终态必须记录执行模式，运行后再次确认没有通配、管理员或沙箱外权限残留。
+6. v1.1.0 真实前向测试必须证明：不匹配的合同命令在 Worker 启动前失败；匹配命令的真实 Worker 生成有效结构化 `checks` 和 `change-manifest.json`。
 
 ## 13. 变更与发布
 

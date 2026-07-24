@@ -72,6 +72,35 @@ function Read-JsonFile {
     catch { throw "$Label is not valid UTF-8 JSON." }
 }
 
+function Get-VerificationCommands {
+    param([Parameter(Mandatory)] [string]$Path, [Parameter(Mandatory)] [string]$WorkerId)
+    $lines = [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)
+    $headings = @()
+    for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].TrimEnd() -ceq "## Verification") { $headings += $i } }
+    if ($headings.Count -ne 1) { throw "Worker '$WorkerId' contract must contain exactly one ## Verification heading." }
+    $sectionStart = $headings[0] + 1
+    $sectionEnd = $lines.Count
+    for ($i = $sectionStart; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^##\s+') { $sectionEnd = $i; break } }
+    $openings = @()
+    for ($i = $sectionStart; $i -lt $sectionEnd; $i++) { if ($lines[$i].Trim() -ceq '```powershell') { $openings += $i } }
+    if ($openings.Count -ne 1) { throw "Worker '$WorkerId' Verification must contain exactly one powershell fenced block." }
+    $cursor = $openings[0] + 1
+    $commands = @()
+    while ($cursor -lt $sectionEnd -and $lines[$cursor].Trim() -cne '```') {
+        $command = $lines[$cursor]
+        if (-not [string]::IsNullOrWhiteSpace($command)) {
+            if ($command -cne $command.Trim() -or $command -match '[;`]' -or $command -match '(?i)\$\{?env:|%[A-Z_][A-Z0-9_]*%') {
+                throw "Worker '$WorkerId' Verification contains an unsafe or non-canonical command line."
+            }
+            if ($commands -ccontains $command) { throw "Worker '$WorkerId' Verification contains a duplicate command." }
+            $commands += $command
+        }
+        $cursor++
+    }
+    if ($cursor -ge $sectionEnd -or $commands.Count -lt 1) { throw "Worker '$WorkerId' Verification block is empty or unterminated." }
+    return @($commands)
+}
+
 if ($TaskSlug -notmatch '^[a-z0-9][a-z0-9-]{0,62}$') { throw "TaskSlug is invalid." }
 $resolvedPlanPath = [System.IO.Path]::GetFullPath($PlanPath)
 if (-not $resolvedPlanPath.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { throw "PLAN.json must stay inside the project root." }
@@ -149,6 +178,7 @@ foreach ($worker in $plan.workers) {
     if (-not $taskPath.StartsWith($expectedTaskPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or -not $taskPath.EndsWith(".md")) { throw "Worker '$id' task_path is outside the task worker directory." }
     $absoluteTaskPath = Join-Path $resolvedRoot $taskPath
     if (-not (Test-Path -LiteralPath $absoluteTaskPath -PathType Leaf) -or (Get-Item $absoluteTaskPath).Length -gt 12288) { throw "Worker '$id' task contract is missing or oversized." }
+    $verificationCommands = @(Get-VerificationCommands -Path $absoluteTaskPath -WorkerId $id)
 
     $selectedModules = @()
     $ownedRoots = @()
@@ -175,6 +205,7 @@ foreach ($worker in $plan.workers) {
     $worker.write_scope = $normalizedScopes
     $worker.module_ids = $selectedModules
     $worker | Add-Member -NotePropertyName resolved_constraint_paths -NotePropertyValue $resolvedConstraints -Force
+    $worker | Add-Member -NotePropertyName resolved_verification_commands -NotePropertyValue $verificationCommands -Force
     $workerMap[$id] = $worker
 }
 

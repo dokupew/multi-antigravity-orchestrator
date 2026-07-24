@@ -35,7 +35,10 @@ function Write-Json {
 function New-WorkerContract {
     param([string]$Id, [hashtable]$Config)
     $json = $Config | ConvertTo-Json -Depth 10 -Compress
-    Write-Utf8 -Path (Join-Path $testRoot ".codex/orchestration/build/workers/$Id.md") -Content "# $Id`n<!-- FAKE_WORKER_CONFIG $json -->"
+    $commands = if ($Config.ContainsKey("verification_commands")) { @($Config.verification_commands) } else { @(".\venv\Scripts\python.exe -B -m pytest -q tests\$Id") }
+    $fence = '```'
+    $content = "# $Id`n<!-- FAKE_WORKER_CONFIG $json -->`n`n## Verification`n`nRun only these commands:`n`n${fence}powershell`n$($commands -join "`n")`n$fence`n"
+    Write-Utf8 -Path (Join-Path $testRoot ".codex/orchestration/build/workers/$Id.md") -Content $content
 }
 
 function New-Plan {
@@ -66,7 +69,9 @@ try {
     & $initializer -ProjectRoot $initializedRoot -ModuleRoots @("src/backend") | Out-Null
     $initializedProjectRules = [System.IO.File]::ReadAllText((Join-Path $initializedRoot "AGENTS.md"), [System.Text.Encoding]::UTF8)
     $initializedModuleRules = [System.IO.File]::ReadAllText((Join-Path $initializedRoot "src/backend/AGENTS.md"), [System.Text.Encoding]::UTF8)
+    $initializedManifest = [System.IO.File]::ReadAllText((Join-Path $initializedRoot ".codex/orchestration/PROJECT.json"), [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     Report-Test "Initializer copies maintained UTF-8 governance assets" ($initializedProjectRules -notmatch '^# Project Constraints' -and $initializedModuleRules -notmatch '^# Module Constraints')
+    Report-Test "Initializer default allowed_roots match governance" ((@($initializedManifest.allowed_roots) -join '|') -eq 'src/|tests/|docs/')
 
     foreach ($dir in @("src/backend","src/frontend","tests/backend","tests/frontend","tests/acceptance",".codex/orchestration")) { New-Item -ItemType Directory -Path (Join-Path $testRoot $dir) -Force | Out-Null }
     Write-Utf8 -Path (Join-Path $testRoot "AGENTS.md") -Content "# Project constraints"
@@ -89,17 +94,25 @@ try {
     $planPath = Join-Path $testRoot ".codex/orchestration/build/PLAN.json"
     Write-Json -Path $planPath -Value $plan
     $validated = & $validator -ProjectRoot $testRoot -PlanPath $planPath -TaskSlug "build"
-    Report-Test "Schema v3 plan derives module constraints" ($validated.schema_version -eq 3 -and @($validated.workers[0].resolved_constraint_paths).Count -eq 2)
+    Report-Test "Schema v3 plan derives constraints and verification commands" ($validated.schema_version -eq 3 -and @($validated.workers[0].resolved_constraint_paths).Count -eq 2 -and @($validated.workers[0].resolved_verification_commands).Count -eq 1)
 
     $result = (& $runner -ProjectRoot $testRoot -TaskSlug "build" -FakeAgyPath $fakeAgy) | ConvertFrom-Json
     Report-Test "Independent implementers overlap before acceptor" ($result.result_status -eq "success" -and $result.actual_max_concurrency -eq 2 -and $result.worker_counts.success -eq 3 -and $result.terminal_execution_mode -eq "sandbox")
     Report-Test "All product changes are reported" ($result.product_audit.changed_file_count -eq 2 -and $result.product_audit.violation_count -eq 0)
+    $changeManifest = [System.IO.File]::ReadAllText((Join-Path $testRoot $result.product_audit.change_manifest), [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    $addedChanges = @($changeManifest.changes | Where-Object { $_.status -eq 'added' -and $_.reported -and $null -ne $_.after_sha256 -and $null -eq $_.before_sha256 })
+    Report-Test "Change manifest records added files, hashes, and worker ownership" ($addedChanges.Count -eq 2 -and ((@($addedChanges.worker_id | Sort-Object) -join '|') -eq 'backend|frontend'))
     $firstRun = [string]$result.run_id
     $second = (& $runner -ProjectRoot $testRoot -TaskSlug "build" -FakeAgyPath $fakeAgy) | ConvertFrom-Json
     Report-Test "Every run uses a unique handoff directory" ($second.run_id -ne $firstRun -and $second.result_status -eq "success")
 
     $safeSettingsPath = Join-Path $testRoot "safe-antigravity-settings.json"
-    Write-Json -Path $safeSettingsPath -Value ([ordered]@{ permissions = [ordered]@{ allow = @("command(.\venv\Scripts\python.exe -B -m pytest -q tests/backend)") } })
+    $defaultCommandRules = @(
+        "command(.\venv\Scripts\python.exe -B -m pytest -q tests\backend)",
+        "command(.\venv\Scripts\python.exe -B -m pytest -q tests\frontend)",
+        "command(.\venv\Scripts\python.exe -B -m pytest -q tests\acceptance)"
+    )
+    Write-Json -Path $safeSettingsPath -Value ([ordered]@{ permissions = [ordered]@{ allow = $defaultCommandRules } })
     $hostBackend = @{ sleep_ms=100; status="success"; forbid_sandbox=$true; changed_files=@() }
     $hostFrontend = @{ sleep_ms=100; status="success"; forbid_sandbox=$true; changed_files=@() }
     $hostAcceptance = @{ sleep_ms=100; status="success"; forbid_sandbox=$true; changed_files=@() }
@@ -107,6 +120,27 @@ try {
     Write-Json -Path $planPath -Value $hostPlan
     $hostResult = (& $runner -ProjectRoot $testRoot -TaskSlug "build" -FakeAgyPath $fakeAgy -AllowWindowsHostCommands -TestPermissionSettingsPath $safeSettingsPath) | ConvertFrom-Json
     Report-Test "Explicit Windows Host mode omits sandbox" ($hostResult.result_status -eq "success" -and $hostResult.terminal_execution_mode -eq "windows-host-explicit")
+
+    $runRoot = Join-Path $testRoot ".codex/orchestration/build/runs"
+    $preflightCases = @(
+        @{ name="Contract command not allowed"; backend=@{ sleep_ms=0; status="success"; verification_commands=@("git status") }; settings=$defaultCommandRules },
+        @{ name="Path separator mismatch"; backend=@{ sleep_ms=0; status="success"; verification_commands=@(".\venv\Scripts\python.exe -B -m pytest -q tests/backend") }; settings=$defaultCommandRules },
+        @{ name="Partial command coverage"; backend=$hostBackend; settings=@($defaultCommandRules[0], $defaultCommandRules[1]) }
+    )
+    $preflightRejected = 0
+    foreach ($case in $preflightCases) {
+        $casePlan = New-Plan -BackendConfig $case.backend -FrontendConfig $hostFrontend -AcceptanceConfig $hostAcceptance
+        Write-Json -Path $planPath -Value $casePlan
+        Write-Json -Path $safeSettingsPath -Value ([ordered]@{ permissions = [ordered]@{ allow = @($case.settings) } })
+        $beforeRuns = @(Get-ChildItem -LiteralPath $runRoot -Directory).Count
+        $diagnosticOk = $false
+        try { & $runner -ProjectRoot $testRoot -TaskSlug "build" -FakeAgyPath $fakeAgy -AllowWindowsHostCommands -TestPermissionSettingsPath $safeSettingsPath | Out-Null }
+        catch { $diagnosticOk = $_.Exception.Message -match '^contract-command-permission-missing:' }
+        $afterRuns = @(Get-ChildItem -LiteralPath $runRoot -Directory).Count
+        if ($diagnosticOk -and $beforeRuns -eq $afterRuns) { $preflightRejected++ }
+    }
+    Report-Test "Contract permission mismatches fail before run creation" ($preflightRejected -eq $preflightCases.Count)
+    Write-Json -Path $safeSettingsPath -Value ([ordered]@{ permissions = [ordered]@{ allow = $defaultCommandRules } })
 
     $unsafeSettingsPath = Join-Path $testRoot "unsafe-antigravity-settings.json"
     $unsafeSettings = @(
@@ -149,6 +183,57 @@ try {
     $badConstraint = (& $runner -ProjectRoot $testRoot -TaskSlug "build" -FakeAgyPath $fakeAgy) | ConvertFrom-Json
     $badConstraintAcceptance = @($badConstraint.workers | Where-Object id -eq "acceptance")[0]
     Report-Test "Malformed constraint update blocks dependents" ($badConstraint.result_status -eq "blocked" -and $badConstraintAcceptance.status -eq "skipped-dependency")
+
+    $fence = '```'
+    $validBackendContract = [System.IO.File]::ReadAllText((Join-Path $testRoot ".codex/orchestration/build/workers/backend.md"), [System.Text.Encoding]::UTF8)
+    $invalidContracts = @(
+        "# backend`n",
+        ($validBackendContract + "`n## Verification`n`n${fence}powershell`ngit status`n$fence`n"),
+        "# backend`n`n## Verification`n`n${fence}powershell`ngit status; git diff`n$fence`n",
+        "# backend`n`n## Verification`n`n${fence}powershell`n`$env:MODE='test'`n$fence`n"
+    )
+    $invalidContractCount = 0
+    foreach ($invalidContract in $invalidContracts) {
+        $grammarPlan = New-Plan -BackendConfig $successBackend -FrontendConfig $successFrontend -AcceptanceConfig $successAcceptance
+        Write-Json -Path $planPath -Value $grammarPlan
+        Write-Utf8 -Path (Join-Path $testRoot ".codex/orchestration/build/workers/backend.md") -Content $invalidContract
+        try { & $validator -ProjectRoot $testRoot -PlanPath $planPath -TaskSlug "build" | Out-Null } catch { $invalidContractCount++ }
+    }
+    Report-Test "Invalid Verification contract grammar fails validation" ($invalidContractCount -eq $invalidContracts.Count)
+
+    $backendCommand = ".\venv\Scripts\python.exe -B -m pytest -q tests\backend"
+    $secondBackendCommand = ".\venv\Scripts\python.exe -B -m pytest -q tests\backend\extra"
+    $invalidCheckConfigs = @(
+        @{ sleep_ms=0; status="success"; checks=@(@{command=$backendCommand;exit_code=0;result="passed"}) },
+        @{ sleep_ms=0; status="success"; checks=@(@{command="git status";exit_code=0;result="passed";declared=$true}) },
+        @{ sleep_ms=0; status="success"; checks=@(@{command=$backendCommand;exit_code=0;result="passed";declared=$true},@{command=$backendCommand;exit_code=0;result="passed";declared=$true}) },
+        @{ sleep_ms=0; status="success"; checks=@(@{command=$backendCommand;exit_code=1;result="failed";declared=$true}) },
+        @{ sleep_ms=0; status="success"; verification_commands=@($backendCommand,$secondBackendCommand); checks=@(@{command=$backendCommand;exit_code=0;result="passed";declared=$true}) }
+    )
+    $invalidChecksRejected = 0
+    $undeclaredDiagnosticSafe = $false
+    foreach ($invalidCheckConfig in $invalidCheckConfigs) {
+        $checksPlan = New-Plan -BackendConfig $invalidCheckConfig -FrontendConfig @{sleep_ms=0;status="success"} -AcceptanceConfig @{sleep_ms=0;status="success"}
+        Write-Json -Path $planPath -Value $checksPlan
+        $checksResult = (& $runner -ProjectRoot $testRoot -TaskSlug "build" -FakeAgyPath $fakeAgy) | ConvertFrom-Json
+        $checksBackend = @($checksResult.workers | Where-Object id -eq "backend")[0]
+        if ($checksBackend.status -eq "failed" -and $checksBackend.diagnostics -contains "handoff-invalid") { $invalidChecksRejected++ }
+        if (@($invalidCheckConfig.checks | Where-Object { $_.command -eq "git status" }).Count -gt 0) {
+            $undeclaredDiagnosticSafe = (($checksResult | ConvertTo-Json -Depth 10 -Compress) -notmatch "git status")
+        }
+    }
+    Report-Test "Malformed, undeclared, duplicate, failed, or incomplete checks are rejected" ($invalidChecksRejected -eq $invalidCheckConfigs.Count)
+    Report-Test "Undeclared command failure keeps aggregate diagnostic safe" $undeclaredDiagnosticSafe
+
+    Write-Utf8 -Path (Join-Path $testRoot "src/backend/existing.txt") -Content "before"
+    Write-Utf8 -Path (Join-Path $testRoot "src/frontend/delete.txt") -Content "delete me"
+    $manifestPlan = New-Plan -BackendConfig @{sleep_ms=0;status="success";changed_files=@("src/backend/existing.txt");write_files=@(@{path="src/backend/existing.txt";content="after"})} -FrontendConfig @{sleep_ms=0;status="success";changed_files=@("src/frontend/delete.txt");delete_files=@("src/frontend/delete.txt")} -AcceptanceConfig @{sleep_ms=0;status="success"}
+    Write-Json -Path $planPath -Value $manifestPlan
+    $manifestResult = (& $runner -ProjectRoot $testRoot -TaskSlug "build" -FakeAgyPath $fakeAgy) | ConvertFrom-Json
+    $statusManifest = [System.IO.File]::ReadAllText((Join-Path $testRoot $manifestResult.product_audit.change_manifest), [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    $modifiedEntry = @($statusManifest.changes | Where-Object path -eq "src/backend/existing.txt")[0]
+    $deletedEntry = @($statusManifest.changes | Where-Object path -eq "src/frontend/delete.txt")[0]
+    Report-Test "Change manifest distinguishes modified and deleted files" ($manifestResult.result_status -eq "success" -and $modifiedEntry.status -eq "modified" -and $null -ne $modifiedEntry.before_sha256 -and $null -ne $modifiedEntry.after_sha256 -and $deletedEntry.status -eq "deleted" -and $null -ne $deletedEntry.before_sha256 -and $null -eq $deletedEntry.after_sha256)
 
     $overlapPlan = New-Plan -BackendConfig $successBackend -FrontendConfig $successFrontend -AcceptanceConfig $successAcceptance
     $overlapPlan.workers[1].write_scope = @("src/backend/shared/")

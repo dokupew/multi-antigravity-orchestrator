@@ -140,7 +140,7 @@ if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
 } else {
     $manifest = [ordered]@{
         schema_version = 1
-        allowed_roots = @("src/", "tests/", "docs/", "output/")
+        allowed_roots = @("src/", "tests/", "docs/")
         project_constraints = @("AGENTS.md")
         modules = @($moduleRecords)
     }

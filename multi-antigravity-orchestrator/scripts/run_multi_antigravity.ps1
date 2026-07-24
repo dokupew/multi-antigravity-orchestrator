@@ -112,6 +112,16 @@ if ($AllowWindowsHostCommands) {
     if ($toolPermission -eq "always-proceed" -or $dangerousRules.Count -gt 0 -or $exactCommandRules.Count -lt 1) {
         throw "Windows Host mode requires narrow command allow rules and rejects wildcard, unsandboxed, admin-escalation, or always-proceed permissions."
     }
+    $missingCommandGrants = @()
+    foreach ($worker in @($plan.workers)) {
+        foreach ($command in @($worker.resolved_verification_commands)) {
+            $requiredRule = "command($command)"
+            if ($allowRules -cnotcontains $requiredRule) { $missingCommandGrants += "worker=$($worker.id) missing=$requiredRule" }
+        }
+    }
+    if ($missingCommandGrants.Count -gt 0) {
+        throw "contract-command-permission-missing: $($missingCommandGrants -join '; ')"
+    }
 }
 
 # 3. Create Isolated Run Directories
@@ -181,10 +191,16 @@ function Get-SnapshotChanges {
     $paths = @($Before.Keys) + @($After.Keys) | Sort-Object -Unique
     foreach ($path in $paths) {
         if (-not $Before.ContainsKey($path) -or -not $After.ContainsKey($path) -or $Before[$path] -ne $After[$path]) {
-            $changes += [string]$path
+            $status = if (-not $Before.ContainsKey($path)) { "added" } elseif (-not $After.ContainsKey($path)) { "deleted" } else { "modified" }
+            $changes += [ordered]@{
+                path = [string]$path
+                status = $status
+                before_sha256 = if ($Before.ContainsKey($path)) { $Before[$path] } else { $null }
+                after_sha256 = if ($After.ContainsKey($path)) { $After[$path] } else { $null }
+            }
         }
     }
-    return @($changes | Sort-Object -Unique)
+    return @($changes | Sort-Object path)
 }
 
 $initialHashes = @{}
@@ -285,6 +301,7 @@ foreach ($w in $plan.workers) {
         result = $null
         report = ""
         changedFiles = @()
+        checks = @()
         constraintUpdates = @()
         constraintHashesAtStart = @{}
         tokenUsage = [ordered]@{
@@ -416,6 +433,27 @@ while ($true) {
                 $wState.status = "failed"
                 continue
             }
+
+            # Validate structured checks against the immutable task contract.
+            $checksOk = $resObj.checks -is [Array]
+            $validatedChecks = @()
+            $seenCheckCommands = @()
+            $declaredCommands = @($wConfig.resolved_verification_commands | ForEach-Object { [string]$_ })
+            if ($checksOk) {
+                foreach ($check in @($resObj.checks)) {
+                    $checkKeys = @(Get-Member -InputObject $check -MemberType NoteProperty | Select-Object -ExpandProperty Name)
+                    if ($checkKeys.Count -ne 4 -or $checkKeys -notcontains "command" -or $checkKeys -notcontains "exit_code" -or $checkKeys -notcontains "result" -or $checkKeys -notcontains "declared") { $checksOk = $false; break }
+                    $checkCommand = [string]$check.command
+                    $checkResult = [string]$check.result
+                    $checkExitCode = $check.exit_code
+                    if ($declaredCommands -cnotcontains $checkCommand -or $seenCheckCommands -ccontains $checkCommand -or $check.declared -isnot [bool] -or -not [bool]$check.declared -or ($checkExitCode -isnot [int] -and $checkExitCode -isnot [long]) -or $checkResult -notin @("passed", "failed", "blocked")) { $checksOk = $false; break }
+                    if ($normStatus -eq "success" -and ([long]$checkExitCode -ne 0 -or $checkResult -ne "passed")) { $checksOk = $false; break }
+                    $seenCheckCommands += $checkCommand
+                    $validatedChecks += [ordered]@{ command = $checkCommand; exit_code = [long]$checkExitCode; result = $checkResult; declared = $true }
+                }
+            }
+            if ($normStatus -eq "success" -and ((@($seenCheckCommands | Sort-Object) -join "`n") -cne (@($declaredCommands | Sort-Object) -join "`n"))) { $checksOk = $false }
+            if (-not $checksOk) { $wState.status = "failed"; continue }
 
             # Validate changed_files inside declared write_scope
             $changedOk = $true
@@ -582,6 +620,7 @@ while ($true) {
             $wState.report = $repContent
             $wState.reportBytes = [int64]$repItem.Length
             $wState.changedFiles = $reportedChangedFiles
+            $wState.checks = $validatedChecks
             $wState.constraintUpdates = $reportedConstraintUpdates
             $wState.tokenUsage = $validatedTokenUsage
         }
@@ -640,6 +679,7 @@ while ($true) {
             $constraintReportInstruction = ", Constraint Updates"
             $tokenUsageInstruction = 'In result.json, token_usage must contain input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens, and source. Use source "client" only for authoritative client counts; otherwise use null counts and source "unavailable". Never infer counts from logs or file sizes.'
             $changeReportInstruction = 'In result.json, changed_files lists only project-relative files created, modified, or deleted during this run; do not repeat files that already existed unchanged from an earlier run. constraint_updates must be an array whose items have exactly path, summary, and reason. Every constraint update path must also appear in changed_files. Use an empty array when no constraint changed during this run.'
+            $checkReportInstruction = 'In result.json, checks must be an array. Each item must have exactly command, exit_code, result, and declared. Copy command exactly from the task contract Verification block, use an integer exit_code, use result passed, failed, or blocked, and set declared to true. Do not report undeclared or duplicate commands. A success result must report every contract verification command with exit_code 0 and result passed.'
 
             $hostCommandInstruction = if ($AllowWindowsHostCommands) {
                 "Windows Host mode is active by explicit user authorization. Do not use terminal commands except the exact verification commands written in the task contract. Preserve every command token and path separator exactly as written because command permissions are exact. Use file tools for inspection and editing. If another command is required, stop and report blocked instead of requesting broader permission."
@@ -656,6 +696,7 @@ Before exiting, write $workerRunRelDir/result.json with exactly these top-level 
 Keep result.json concise and under 12 KiB. Complete the implementation and verification before returning.
 $tokenUsageInstruction
 $changeReportInstruction
+$checkReportInstruction
 Unless the task says Codex must inspect the output, perform the applicable visual review yourself. For PDFs, documents, images, slides, and web UI, render or open the output and inspect its appearance; record what you inspected.
 Also write $workerRunRelDir/report.md as a concise plain-text handoff under 4 KiB with Markdown headings: Outcome, Deliverables, Checks, Risks, Constraint Candidates$constraintReportInstruction, Token Usage. State "not applicable" where needed and "unavailable" if token usage is not exposed. Do not include credentials, account identifiers, raw authentication logs, or ask Codex to read artifacts when the report can summarize them.
 After both handoff files are fully written, exit the CLI process immediately.
@@ -725,12 +766,32 @@ After both handoff files are fully written, exit the CLI process immediately.
 $runProductSnapshotAfter = Get-ProductSnapshot
 $runProductChanges = @(Get-SnapshotChanges -Before $runProductSnapshotBefore -After $runProductSnapshotAfter)
 $reportedProductChanges = @($workerStateMap.Values | ForEach-Object { @($_.changedFiles) } | ForEach-Object { ([string]$_).Replace('\', '/').Trim('/') } | Sort-Object -Unique)
-$productAuditViolations = @($runProductChanges | Where-Object { $reportedProductChanges -notcontains $_ })
+$changeManifestEntries = @()
+foreach ($change in $runProductChanges) {
+    $changePath = [string]$change.path
+    $reporter = @($workerStateMap.Values | Where-Object { @($_.changedFiles | ForEach-Object { ([string]$_).Replace('\', '/').Trim('/') }) -ccontains $changePath } | Select-Object -First 1)
+    $isReported = $reportedProductChanges -ccontains $changePath
+    $changeManifestEntries += [ordered]@{
+        path = $changePath
+        status = [string]$change.status
+        before_sha256 = $change.before_sha256
+        after_sha256 = $change.after_sha256
+        worker_id = if ($reporter.Count -gt 0) { [string]$reporter[0].id } else { $null }
+        reported = $isReported
+        violation = if ($isReported) { $null } else { "unreported-product-change" }
+    }
+}
+$productAuditViolations = @($changeManifestEntries | Where-Object { $null -ne $_.violation } | ForEach-Object { $_.path })
+$changeManifestRelPath = "$runRelDir/change-manifest.json"
+$changeManifestPath = Join-Path $runDir "change-manifest.json"
+$changeManifest = [ordered]@{ schema_version = 1; roots = @($plan.resolved_allowed_roots); changes = $changeManifestEntries }
+[System.IO.File]::WriteAllText($changeManifestPath, ($changeManifest | ConvertTo-Json -Depth 8), $utf8NoBom)
 $productAudit = [ordered]@{
     roots = @($plan.resolved_allowed_roots)
     changed_file_count = $runProductChanges.Count
     violation_count = $productAuditViolations.Count
     violations = $productAuditViolations
+    change_manifest = $changeManifestRelPath
 }
 
 $totalElapsedSeconds = [int]((Get-Date) - $startTimeOverall).TotalSeconds
@@ -762,6 +823,7 @@ foreach ($wState in $workerStateMap.Values) {
         exit_code = $wState.exitCode
         diagnostics = @(Get-SafeWorkerDiagnostics -WorkerState $wState)
         changed_files = $wState.changedFiles
+        checks = $wState.checks
         constraint_updates = $wState.constraintUpdates
         token_usage = $wState.tokenUsage
         report_bytes = $wState.reportBytes

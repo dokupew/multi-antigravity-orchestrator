@@ -1,4 +1,4 @@
 interface:
   display_name: "多 Antigravity 编排器"
-  short_description: "按模块约束协调多个真实 Antigravity Worker"
-  default_prompt: "使用 $multi-antigravity-orchestrator 拆分模块任务，运行真实 Worker 并完成独立验收。"
+  short_description: "按模块约束、命令预检和差异审计协调真实 Worker"
+  default_prompt: "使用 $multi-antigravity-orchestrator 拆分模块任务，预检合同命令，运行真实 Worker 并按变更清单完成独立验收。"
