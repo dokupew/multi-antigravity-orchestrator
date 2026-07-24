@@ -1,31 +1,30 @@
 ---
 name: multi-antigravity-orchestrator
-description: Coordinate maintained multi-worker Antigravity CLI implementations on Windows. Codex establishes a durable PROJECT.json registry plus project/module AGENTS.md constraint chains, assigns modules and orderly write roots, starts one supervised process in blocking or background mode, and decides from isolated aggregate results and deterministic quality gates. Use for complex multi-component builds, long-running work, iterative maintenance of previously owned modules, parallel implementation, isolated context windows, or dependent acceptance checks. The skill protects planner context but may increase total worker and aggregate token usage.
+description: 在 Windows 上由 Codex 统筹多个真实 Antigravity CLI Worker，按模块约束和依赖关系完成复杂多组件实现、长期迭代与独立验收。适用于前后端分工、模块化维护、长任务阻塞等待和需要独立 Acceptor 的工程；不用于简单问答或单文件小改动。
 ---
 
 # Multi-Antigravity Orchestrator
 
-Supervise fresh Antigravity CLI workers while Codex retains project governance, planning, deterministic final validation, and the final decision.
+Codex 负责任务拆分、项目约束和最终判断；真实 Antigravity Worker 负责实现、自测和 handoff。
 
-Read [references/project-governance.md](references/project-governance.md) for project initialization or maintenance. Read [references/protocol.md](references/protocol.md) when writing or diagnosing a plan. Read [references/background-execution.md](references/background-execution.md) before starting work likely to outlast one normal Codex tool call.
+项目初始化或维护时读取 [项目治理](references/project-governance.md)。编写计划、诊断终态或定向重试时读取 [运行协议](references/protocol.md)。修改本 Skill 时先读取同目录及下级 `AGENTS.md`。
 
-## 1. Establish durable project governance
+## 1. 建立项目治理
 
-1. Inspect the relevant existing layout and `AGENTS.md` hierarchy.
-2. Run `scripts/initialize_multi_project.ps1` for a new project or to register new modules. It preserves existing constraints and maintains `.codex/orchestration/PROJECT.json`.
-3. Keep project-wide rules and executable final quality gates in root `AGENTS.md`. Keep module ownership, interfaces, conventions, tests, and durable invariants in module `AGENTS.md` files.
-4. Keep allowed roots, module IDs, module write roots, and module constraint chains in `PROJECT.json`. Do not duplicate them in every task plan.
-5. Let a module owner update its own constraints only inside its registered write roots and report each update. Keep `PROJECT.json` and root governance Codex-owned during ordinary implementation.
+1. 检查项目根 `AGENTS.md`、模块 `AGENTS.md` 和 `.codex/orchestration/PROJECT.json`。
+2. 新项目或新增模块时运行 `scripts/initialize_multi_project.ps1`；不得覆盖已有约束。
+3. 根约束保存跨模块规则和最终质量门；模块约束保存所有权、接口、约定、测试入口和长期不变量。
+4. 工程文件按模块写入根归位，运行产物只进入 `.codex/orchestration/<task>/runs/<run-id>/`。
 
-## 2. Write a version-3 plan and contracts
+## 2. 编写唯一的 schema-v3 计划
 
-Create `.codex/orchestration/<task>/PLAN.json` and immutable contracts under `.codex/orchestration/<task>/workers/`.
+在 `.codex/orchestration/<task>/` 下创建 `PLAN.json` 和 `workers/<id>.md`：
 
 ```json
 {
   "schema_version": 3,
   "task_slug": "example-task",
-  "max_concurrency": 3,
+  "max_concurrency": 2,
   "project_manifest": ".codex/orchestration/PROJECT.json",
   "workers": [
     {
@@ -38,58 +37,37 @@ Create `.codex/orchestration/<task>/PLAN.json` and immutable contracts under `.c
       "write_scope": ["src/backend/", "tests/backend/"],
       "module_ids": ["backend"],
       "timeout_minutes": 45
-    },
-    {
-      "id": "acceptor",
-      "cli": "antigravity",
-      "role": "acceptor",
-      "task_path": ".codex/orchestration/example-task/workers/acceptor.md",
-      "model": "gemini-3.6-flash-high",
-      "depends_on": ["backend"],
-      "write_scope": [],
-      "module_ids": ["backend"],
-      "timeout_minutes": 15
     }
   ]
 }
 ```
 
-State each worker's objective, module responsibility, interface boundaries, acceptance checks, and stop conditions. The validator derives the ordered constraint chain from `PROJECT.json` and rejects module ownership mismatches or omitted ancestor `AGENTS.md` files.
+- Implementer 必须有独立写入范围；Acceptor 必须依赖其覆盖的 Implementer，可写独立验收模块，但不得修改实现模块。
+- 无依赖且写入范围不重叠的 Worker 才能并发，最大并发数为 3。
+- Worker 契约写清目标、禁止修改项、模块边界、测试、handoff 和停止条件。
+- Worker 先读取派生约束链；修改自己的模块约束时必须在 handoff 中报告。
 
-Require one acceptor to cover every implementer. Parallel workers need disjoint scopes and modules.
-
-## 3. Select one execution mode
-
-Use blocking mode for short work:
-
-```powershell
-$skillRoot = Join-Path $env:USERPROFILE ".codex/skills/multi-antigravity-orchestrator"
-$runner = Join-Path $skillRoot "scripts/run_multi_antigravity.ps1"
-& $runner -ProjectRoot $projectRoot -TaskSlug $taskSlug -AutoApproveWorkerTools
-```
-
-Use `-AutoApproveWorkerTools` only after explicit authorization. It never bypasses authentication or permission controls. Each invocation creates a unique `.codex/orchestration/<task>/runs/<run-id>/`; wait on the same blocking handle and do not inspect live logs.
-
-Use background mode for long work:
+## 3. 保持一个阻塞句柄
 
 ```powershell
-$starter = Join-Path $skillRoot "scripts/start_multi_antigravity_background.ps1"
-$checker = Join-Path $skillRoot "scripts/check_multi_antigravity_background.ps1"
-$run = & $starter -ProjectRoot $projectRoot -TaskSlug $taskSlug -AutoApproveWorkerTools | ConvertFrom-Json
-# On a later user request or supported sparse wakeup, check exactly once:
-$status = & $checker -ProjectRoot $projectRoot -TaskSlug $taskSlug | ConvertFrom-Json
+$runner = Join-Path $env:USERPROFILE ".codex/skills/multi-antigravity-orchestrator/scripts/run_multi_antigravity.ps1"
+& $runner -ProjectRoot $projectRoot -TaskSlug $taskSlug
 ```
 
-Return promptly after background start. Do not simulate waiting with repeated Codex tool calls. If a supported task-scoped automation is available, use a sparse 5-10 minute wakeup that performs one check per activation and stop it after `terminal` or `failed`. Otherwise preserve the run ID and check only when the user asks or the product wakes the task.
+如果用户已经配置了 Antigravity Project，可显式传入 `-AntigravityProjectId`。Skill 不发现、创建或修改 Project，也不修改全局/Project 权限。
 
-## 4. Decide and validate
+Windows 默认沙箱反复返回 `escalate_admin()` 且用户明确授权改变执行策略时，先按[运行协议](references/protocol.md)检查实际 CLI 权限，再显式传入 `-AllowWindowsHostCommands`。该模式只省略 `--sandbox`，拒绝通配、沙箱外、管理员升级和 `always-proceed` 权限；不要把它设为默认值。
 
-- Background `running`: report that supervision continues and retain the run ID; do not inspect logs.
-- Background `failed`: report the compact reason and named log paths. Inspect them only to diagnose the failure.
-- Background `terminal`: branch on the embedded aggregate `signal.result_status`.
-- Aggregate `success`: review changed files, constraint updates, and known/unknown worker token usage. Then run the deterministic gates recorded in applicable `AGENTS.md` files.
-- `partial` or `blocked`: inspect only the terminal summary and named blocker artifacts. Make a targeted new run; never reinterpret a timed-out handoff as success.
+长任务与短任务使用同一个 Runner。工具返回原生继续句柄时，只等待该句柄；不得启动后台副本、轮询状态文件、重连会话或检查活跃 Worker 的日志。
 
-Treat `token_usage.source: client` as authoritative. Keep unknown counts as `unavailable`; never infer them from authentication logs or file sizes.
+## 4. 权限边界
 
-Use schema v1/v2 only for existing plans. Create new work as schema v3.
+- 只调用真实 `agy`；默认使用 `--sandbox --mode accept-edits --add-dir`，显式 Windows Host 模式仅省略 `--sandbox`。
+- 禁止 `--dangerously-skip-permissions`、Hook 注入和权限配置写入。
+- Headless 权限不足是外部环境阻塞。终态后报告简短诊断并停止，不自动重试或扩权。
+
+## 5. 根据聚合结果决策
+
+- `success`：检查改动、约束更新、产品审计和 Token 已知/未知计数，再运行根 `AGENTS.md` 的最终质量门。
+- `partial` 或 `blocked`：只读取聚合报告和被点名的失败证据；修订相关 Worker 契约后创建新 run。
+- 不从原始认证、权限或 CLI 日志推断 Token；未知值保持 `unavailable`。
