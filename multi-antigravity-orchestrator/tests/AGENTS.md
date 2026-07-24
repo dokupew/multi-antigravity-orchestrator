@@ -22,4 +22,8 @@
 - 旧 handoff 不会被新 run 读取。
 - 计划、Worker 契约和项目清单在运行中不可变。
 - 越界改动、缺失/超限 handoff 和未报告改动会阻塞聚合成功。
-
+- 默认 Worker 启动参数包含 `--sandbox`。
+- 显式 Windows Host 模式省略 `--sandbox`，保留其他参数，并在聚合终态报告执行模式。
+- Host 模式接受 Windows PowerShell 形式的精确命令规则。
+- Host 模式遇到 `command(*)`、等效 `command(.*)`、沙箱外、管理员升级、`always-proceed` 或无窄命令 allow 规则时，在创建 run 前失败。
+- `constraint_updates` 使用错误键名或与当前 run 实际约束变化不一致时，Worker 必须失败并跳过依赖项。

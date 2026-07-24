@@ -25,7 +25,11 @@ param(
 
     [string]$FakeAgyPath,
 
-    [double]$TestTimeoutSeconds = 0
+    [double]$TestTimeoutSeconds = 0,
+
+    [switch]$AllowWindowsHostCommands,
+
+    [string]$TestPermissionSettingsPath
 )
 
 Set-StrictMode -Version Latest
@@ -65,6 +69,49 @@ if (-not [System.IO.Path]::IsPathRooted($agyPath)) {
 
 if (-not (Test-Path -LiteralPath $agyPath -PathType Leaf)) {
     throw "Antigravity CLI executable does not exist: $agyPath"
+}
+
+# Windows host execution is an explicit, fail-closed fallback for a proven
+# AppContainer/escalate_admin incompatibility. It never edits CLI settings.
+$isWindowsHost = $env:OS -eq "Windows_NT"
+if ($AllowWindowsHostCommands -and -not $isWindowsHost) {
+    throw "AllowWindowsHostCommands is supported only on Windows."
+}
+if ($TestPermissionSettingsPath -and -not $FakeAgyPath) {
+    throw "TestPermissionSettingsPath requires FakeAgyPath."
+}
+
+$terminalExecutionMode = if ($AllowWindowsHostCommands) { "windows-host-explicit" } else { "sandbox" }
+if ($AllowWindowsHostCommands) {
+    $permissionSettingsPath = if ($TestPermissionSettingsPath) {
+        [System.IO.Path]::GetFullPath($TestPermissionSettingsPath)
+    } else {
+        Join-Path $env:USERPROFILE ".gemini/antigravity-cli/settings.json"
+    }
+    if (-not (Test-Path -LiteralPath $permissionSettingsPath -PathType Leaf)) {
+        throw "Windows Host mode requires an existing Antigravity CLI settings file."
+    }
+    try {
+        $permissionSettings = [System.IO.File]::ReadAllText($permissionSettingsPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    } catch {
+        throw "Windows Host mode could not parse the Antigravity CLI settings file."
+    }
+    $settingsKeys = @(Get-Member -InputObject $permissionSettings -MemberType NoteProperty | Select-Object -ExpandProperty Name)
+    $toolPermission = if ($settingsKeys -contains "toolPermission") { [string]$permissionSettings.toolPermission } else { "" }
+    $allowRules = @()
+    if ($settingsKeys -contains "permissions") {
+        $permissionKeys = @(Get-Member -InputObject $permissionSettings.permissions -MemberType NoteProperty | Select-Object -ExpandProperty Name)
+        if ($permissionKeys -contains "allow") {
+            $allowRules = @($permissionSettings.permissions.allow | ForEach-Object { [string]$_ })
+        }
+    }
+    $dangerousRules = @($allowRules | Where-Object {
+        $_ -in @("command(*)", "command(.*)") -or $_ -match "(?i)^unsandboxed\(" -or $_ -match "(?i)^escalate_admin\("
+    })
+    $exactCommandRules = @($allowRules | Where-Object { $_ -match "(?i)^command\(" -and $_ -notin @("command(*)", "command(.*)") })
+    if ($toolPermission -eq "always-proceed" -or $dangerousRules.Count -gt 0 -or $exactCommandRules.Count -lt 1) {
+        throw "Windows Host mode requires narrow command allow rules and rejects wildcard, unsandboxed, admin-escalation, or always-proceed permissions."
+    }
 }
 
 # 3. Create Isolated Run Directories
@@ -592,23 +639,29 @@ while ($true) {
             $resultFields = "status, changed_files, checks, risks, constraint_candidates, constraint_updates, token_usage"
             $constraintReportInstruction = ", Constraint Updates"
             $tokenUsageInstruction = 'In result.json, token_usage must contain input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens, and source. Use source "client" only for authoritative client counts; otherwise use null counts and source "unavailable". Never infer counts from logs or file sizes.'
+            $changeReportInstruction = 'In result.json, changed_files lists only project-relative files created, modified, or deleted during this run; do not repeat files that already existed unchanged from an earlier run. constraint_updates must be an array whose items have exactly path, summary, and reason. Every constraint update path must also appear in changed_files. Use an empty array when no constraint changed during this run.'
+
+            $hostCommandInstruction = if ($AllowWindowsHostCommands) {
+                "Windows Host mode is active by explicit user authorization. Do not use terminal commands except the exact verification commands written in the task contract. Preserve every command token and path separator exactly as written because command permissions are exact. Use file tools for inspection and editing. If another command is required, stop and report blocked instead of requesting broader permission."
+            } else { "" }
 
             $prompt = @"
 Act as the sole implementation worker for this project.
 Read and obey $relTaskPath as the complete task contract.
 $constraintInstruction
+$hostCommandInstruction
 Do not modify the task contract.
 Work directly in the current project root. Do not ask Codex for intermediate decisions and do not wait for Codex polling.
 Before exiting, write $workerRunRelDir/result.json with exactly these top-level fields: $resultFields. The status value must be exactly one of: success, partial, blocked.
 Keep result.json concise and under 12 KiB. Complete the implementation and verification before returning.
 $tokenUsageInstruction
+$changeReportInstruction
 Unless the task says Codex must inspect the output, perform the applicable visual review yourself. For PDFs, documents, images, slides, and web UI, render or open the output and inspect its appearance; record what you inspected.
 Also write $workerRunRelDir/report.md as a concise plain-text handoff under 4 KiB with Markdown headings: Outcome, Deliverables, Checks, Risks, Constraint Candidates$constraintReportInstruction, Token Usage. State "not applicable" where needed and "unavailable" if token usage is not exposed. Do not include credentials, account identifiers, raw authentication logs, or ask Codex to read artifacts when the report can summarize them.
 After both handoff files are fully written, exit the CLI process immediately.
 "@
 
             $workerArgs = @(
-                "--sandbox",
                 "--model", [string]$wConfig.model,
                 "--mode", "accept-edits",
                 "--print-timeout", "$($wConfig.timeout_minutes)m",
@@ -616,6 +669,9 @@ After both handoff files are fully written, exit the CLI process immediately.
                 "--add-dir", $resolvedRoot,
                 "--print", $prompt
             )
+            if (-not $AllowWindowsHostCommands) {
+                $workerArgs = @("--sandbox") + $workerArgs
+            }
             if (-not [string]::IsNullOrWhiteSpace($AntigravityProjectId)) {
                 $workerArgs = @("--project", $AntigravityProjectId) + $workerArgs
             }
@@ -758,6 +814,7 @@ $finalTerminalObject = [ordered]@{
     plan_sha256 = $planSha
     project_manifest_sha256 = $projectManifestSha
     elapsed_seconds = $totalElapsedSeconds
+    terminal_execution_mode = $terminalExecutionMode
     max_concurrency = $maxConcurrency
     actual_max_concurrency = $actualMaxConcurrency
     product_audit = $productAudit

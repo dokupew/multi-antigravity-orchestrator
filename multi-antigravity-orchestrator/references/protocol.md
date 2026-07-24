@@ -29,9 +29,17 @@ Worker 字段严格为：`id`、`cli`、`role`、`task_path`、`model`、`depend
 - Supervisor 通过 `run_one_antigravity_worker.ps1` 启动每个 Worker，隔离 stdout、stderr、CLI 日志、心跳与终态信号。
 - Codex 只等待主 Runner 的原始阻塞句柄，不读取运行中心跳和日志。
 
+### Windows 终端执行策略
+
+- 默认使用 `--sandbox`。
+- 只有默认沙箱已产生可复现 `escalate_admin()` 阻塞且用户明确授权时，调用者才传入 `-AllowWindowsHostCommands`。
+- Host 模式只省略 `--sandbox`，仍使用 `--mode accept-edits`、工作区文件权限、模块写入范围和产品审计；Skill 不写入权限配置。
+- 启动前拒绝 `command(*)`、等效全命令正则 `command(.*)`、任何 `unsandboxed(...)`、任何 `escalate_admin(...)`、`toolPermission: always-proceed` 和没有窄范围 `command(...)` allow 规则的配置。
+- Worker 只执行契约逐字列出的验证命令。Windows 契约与权限规则统一使用 CLI 实际申请的 PowerShell 形式，例如 `.\venv\Scripts\python.exe`；不得假设 `/` 与 `\` 会自动等价。需要其他命令时返回阻塞，不扩大权限。
+
 ## 4. 聚合终态
 
-聚合 JSON 至少包含：schema、event、`result_status`、task、run ID/目录、计划与项目清单哈希、耗时、请求/实际并发、产品审计、Worker 状态计数、Token 汇总和逐 Worker 紧凑报告。
+聚合 JSON 至少包含：schema、event、`result_status`、task、run ID/目录、计划与项目清单哈希、耗时、`terminal_execution_mode`、请求/实际并发、产品审计、Worker 状态计数、Token 汇总和逐 Worker 紧凑报告。
 
 产品审计比较 `PROJECT.json` 的 `allowed_roots` 在运行前后的净变化。未被有效 Worker handoff 报告的净变化会阻塞聚合成功。
 

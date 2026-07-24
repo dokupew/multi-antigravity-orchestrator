@@ -436,3 +436,45 @@ v2.0 之后继续迭代出的实验版把环境问题逐次吸收到 Skill 内�
 2. Skill 不检查或写入权限配置；权限不足只返回安全诊断。
 3. 源码重构当前仍在 Git 工作区，尚未提交或推送。
 4. 冒烟目录是本轮临时证据，完成日志记录后可以删除；真实 run 的关键信息已记录在本节。
+
+## 2026-07-24 Windows 长任务与 Host 权限迭代
+
+### 上一版本的问题
+
+1. Windows 默认 `--sandbox` 路径在真实 Antigravity 1.1.6 中反复请求 `escalate_admin()`；Supervisor 虽能正确返回终态，但真实 Worker 无法完成工作。
+2. 首次显式 Host run `20260724T043759133Z-059c9f72` 已完成后端代码和 14 项测试，却因 `constraint_updates` 使用 `file`、`description` 错误键名而被协议门禁拒绝；前端和验收因此跳过。
+3. 修复 handoff 提示后的 run `20260724T044259517Z-542494f0` 仍在验证命令处 soft-deny。真实会话证据显示：契约与 allow 规则使用 `./venv/Scripts/python.exe`，Worker 实际申请的是 `.\venv\Scripts\python.exe`。Antigravity 终端命令权限按 token 精确匹配，未把两种路径分隔符视为等价。
+4. 旧 Host 预检只确认“至少有一条 command allow”，没有防止等效全命令正则 `command(.*)`。
+
+### 本版本约束
+
+- 默认模式继续保留 `--sandbox`；只有用户明确授权时才使用 `-AllowWindowsHostCommands`。
+- Host 模式只省略 `--sandbox`，仍禁止 `--dangerously-skip-permissions`、`command(*)`、`command(.*)`、`unsandboxed(...)`、`escalate_admin(...)` 和 `always-proceed`。
+- Windows Worker 契约和 settings 中的精确验证命令统一采用 `.\venv\Scripts\python.exe` 形式，不使用正则扩大命令权限。
+- Worker handoff 的 `constraint_updates` 每项只能包含 `path`、`summary`、`reason`；只报告当前 run 的净变化。
+- Codex 只等待 Supervisor 的原始阻塞句柄，运行中不轮询日志；权限问题只在终态后读取失败证据。
+
+### 本版本实现
+
+- 新增显式 Windows Host 执行参数和 `terminal_execution_mode` 聚合字段。
+- Host 启动前读取 CLI 设置并 fail-closed 检查危险权限；测试设置覆盖仅允许配合 Fake Worker。
+- Prompt 明确要求逐字保留验证命令的 token 与路径分隔符。
+- Fake Worker 支持断言必须包含或禁止 `--sandbox`。
+- 增加 Host 默认/显式模式、危险权限、handoff 键名和当前 run 变化一致性回归。
+- 源码与安装版 16 个文件逐文件同步，SHA-256 差异为 0。
+
+### 验证结果
+
+- 单 Worker Fake 测试：4/4 通过。
+- 多 Worker Fake 测试：11/11 通过。
+- 所有 PowerShell 脚本 AST 解析通过。
+- Skill Creator `quick_validate.py` 在 `PYTHONUTF8=1` 下通过；未修改 Skill 内容规避 Windows GBK。
+- 真实 run `20260724T044921985Z-dae5c673`：3 success / 0 failed / 0 skipped，耗时 233 秒，`terminal_execution_mode=windows-host-explicit`，产品审计 4 个改动文件、0 个违规。
+- 后端：14 项测试通过；前端：9 项测试通过；独立验收：32 项合并测试、旧版 smoke 16/16、环境检查和 `pip check` 全部通过。
+- Codex 在 run 结束后独立复验同一组根质量门，结果一致。仅存在 Matplotlib/Pyparsing 弃用警告。
+- 三个真实 Worker 均未暴露权威 Token 计数，终态按协议记录为 `unavailable`，未按日志或文件大小估算。
+
+### 未解决项
+
+- 本轮是 Phase 1 数据模型、验证、补偿和预览适配基础；物理 GDS 生成、规范化几何对比和签名基线仍属于 Phase 2。
+- Host 预检仍不从 Markdown 推断命令；这是刻意保留的简化边界。Windows 契约维护者必须保持合同命令与精确 allow 规则逐字一致。

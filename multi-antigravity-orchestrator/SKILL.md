@@ -56,11 +56,13 @@ $runner = Join-Path $env:USERPROFILE ".codex/skills/multi-antigravity-orchestrat
 
 如果用户已经配置了 Antigravity Project，可显式传入 `-AntigravityProjectId`。Skill 不发现、创建或修改 Project，也不修改全局/Project 权限。
 
+Windows 默认沙箱反复返回 `escalate_admin()` 且用户明确授权改变执行策略时，先按[运行协议](references/protocol.md)检查实际 CLI 权限，再显式传入 `-AllowWindowsHostCommands`。该模式只省略 `--sandbox`，拒绝通配、沙箱外、管理员升级和 `always-proceed` 权限；不要把它设为默认值。
+
 长任务与短任务使用同一个 Runner。工具返回原生继续句柄时，只等待该句柄；不得启动后台副本、轮询状态文件、重连会话或检查活跃 Worker 的日志。
 
 ## 4. 权限边界
 
-- 只调用真实 `agy`，使用 `--sandbox --mode accept-edits --add-dir`。
+- 只调用真实 `agy`；默认使用 `--sandbox --mode accept-edits --add-dir`，显式 Windows Host 模式仅省略 `--sandbox`。
 - 禁止 `--dangerously-skip-permissions`、Hook 注入和权限配置写入。
 - Headless 权限不足是外部环境阻塞。终态后报告简短诊断并停止，不自动重试或扩权。
 

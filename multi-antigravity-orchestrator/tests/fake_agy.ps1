@@ -66,6 +66,8 @@ $cfg = @{
     write_files = @()
     constraint_updates = @()
     token_usage = $null
+    require_sandbox = $false
+    forbid_sandbox = $false
 }
 
 if ($taskContent -match "(?s)<!-- FAKE_WORKER_CONFIG\s*(\{.*?\})\s*-->") {
@@ -79,6 +81,16 @@ if ($taskContent -match "(?s)<!-- FAKE_WORKER_CONFIG\s*(\{.*?\})\s*-->") {
         Write-Error "fake_agy.ps1: Invalid JSON in FAKE_WORKER_CONFIG"
         exit 1
     }
+}
+
+$hasSandboxArgument = @($args | Where-Object { $_ -eq "--sandbox" }).Count -gt 0
+if ($cfg.require_sandbox -and -not $hasSandboxArgument) {
+    Write-Error "fake_agy.ps1: Expected --sandbox."
+    exit 21
+}
+if ($cfg.forbid_sandbox -and $hasSandboxArgument) {
+    Write-Error "fake_agy.ps1: Did not expect --sandbox."
+    exit 22
 }
 
 if ($cfg.hang) {
