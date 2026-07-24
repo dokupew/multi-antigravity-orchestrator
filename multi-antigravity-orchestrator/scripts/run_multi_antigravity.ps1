@@ -20,7 +20,8 @@ param(
 
     [string]$AntigravityCli = "agy",
 
-    [switch]$AutoApproveWorkerTools,
+    [ValidatePattern("^[A-Za-z0-9_-]{8,128}$")]
+    [string]$AntigravityProjectId,
 
     [string]$FakeAgyPath,
 
@@ -48,6 +49,10 @@ $resolvedPlanPath = [System.IO.Path]::GetFullPath($PlanPath)
 # 1. Validate Plan
 $validatorScript = Join-Path $PSScriptRoot "validate_multi_plan.ps1"
 $plan = & $validatorScript -ProjectRoot $resolvedRoot -PlanPath $resolvedPlanPath -TaskSlug $TaskSlug
+$singleWorkerRunner = Join-Path $PSScriptRoot "run_one_antigravity_worker.ps1"
+if (-not (Test-Path -LiteralPath $singleWorkerRunner -PathType Leaf)) {
+    throw "Single-worker runner is missing."
+}
 
 # 2. Resolve CLI Path
 $agyPath = if ($FakeAgyPath) { $FakeAgyPath } else { $AntigravityCli }
@@ -110,13 +115,36 @@ function Get-FileSha256 {
     return [System.BitConverter]::ToString($hashBytes).Replace("-", "").ToLowerInvariant()
 }
 
+function Get-ProductSnapshot {
+    $snapshot = @{}
+    foreach ($auditRoot in @($plan.resolved_allowed_roots)) {
+        $absoluteRoot = Join-Path $resolvedRoot ([string]$auditRoot)
+        if (-not (Test-Path -LiteralPath $absoluteRoot -PathType Container)) { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $absoluteRoot -Recurse -Force -File -ErrorAction SilentlyContinue)) {
+            $relative = $file.FullName.Substring($resolvedRoot.Length).TrimStart('\').Replace('\', '/')
+            $snapshot[$relative] = Get-FileSha256 -filePath $file.FullName
+        }
+    }
+    return $snapshot
+}
+
+function Get-SnapshotChanges {
+    param([Parameter(Mandatory)] [hashtable]$Before, [Parameter(Mandatory)] [hashtable]$After)
+    $changes = @()
+    $paths = @($Before.Keys) + @($After.Keys) | Sort-Object -Unique
+    foreach ($path in $paths) {
+        if (-not $Before.ContainsKey($path) -or -not $After.ContainsKey($path) -or $Before[$path] -ne $After[$path]) {
+            $changes += [string]$path
+        }
+    }
+    return @($changes | Sort-Object -Unique)
+}
+
 $initialHashes = @{}
 $initialHashes[$resolvedPlanPath] = Get-FileSha256 -filePath $resolvedPlanPath
 
-if ([int]$plan.schema_version -eq 3) {
-    $resolvedManifestPath = Join-Path $resolvedRoot ([string]$plan.resolved_project_manifest_path)
-    $initialHashes[$resolvedManifestPath] = Get-FileSha256 -filePath $resolvedManifestPath
-}
+$resolvedManifestPath = Join-Path $resolvedRoot ([string]$plan.resolved_project_manifest_path)
+$initialHashes[$resolvedManifestPath] = Get-FileSha256 -filePath $resolvedManifestPath
 
 foreach ($w in $plan.workers) {
     $absTaskPath = Join-Path $resolvedRoot $w.task_path
@@ -153,6 +181,43 @@ function Test-PathIsInsideScope {
         }
     }
     return $false
+}
+
+function Stop-ProcessTree {
+    param([Parameter(Mandatory)] [int]$ProcessId)
+
+    $taskKill = Get-Command "taskkill.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $taskKill) {
+        & $taskKill.Source /PID $ProcessId /T /F 2>$null | Out-Null
+    } else {
+        Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-SafeWorkerDiagnostics {
+    param([Parameter(Mandatory)] [object]$WorkerState)
+
+    $codes = @()
+    if ([string]$WorkerState.status -eq "timed-out") { return @("worker-timeout") }
+    if ([string]$WorkerState.status -eq "skipped-dependency") { return @("dependency-not-successful") }
+    if ([string]$WorkerState.status -ne "failed") { return @() }
+
+    $workerDir = Join-Path $workersBaseDir ([string]$WorkerState.id)
+    if ($null -ne $WorkerState.exitCode -and [int]$WorkerState.exitCode -ne 0) { $codes += "worker-exit-nonzero" }
+    if (-not (Test-Path -LiteralPath (Join-Path $workerDir "result.json") -PathType Leaf)) { $codes += "result-json-missing" }
+    if (-not (Test-Path -LiteralPath (Join-Path $workerDir "report.md") -PathType Leaf)) { $codes += "report-md-missing" }
+    $stderrPath = Join-Path $workerDir "worker-stderr.log"
+    if (Test-Path -LiteralPath $stderrPath -PathType Leaf) {
+        $safeTail = @(Get-Content -LiteralPath $stderrPath -Tail 80 -ErrorAction SilentlyContinue) -join "`n"
+        if ($safeTail -match '(?i)headless mode cannot prompt|required the ["''](?:write_file|command)["''] permission|permission.*auto-denied') {
+            $codes += "external-permission-blocked"
+        }
+        if ($safeTail -match '(?i)not logged in|authentication.*failed|silent auth.*failed') {
+            $codes += "external-auth-blocked"
+        }
+    }
+    if ($codes.Count -eq 0) { $codes += "handoff-invalid" }
+    return @($codes | Sort-Object -Unique)
 }
 
 # 6. Setup Worker Execution Tracking
@@ -202,8 +267,10 @@ function Write-SupervisorHeartbeat {
 }
 
 Write-SupervisorHeartbeat
+$runProductSnapshotBefore = Get-ProductSnapshot
 
 # 7. Main Supervision Loop
+try {
 while ($true) {
     $pendingOrRunning = @($workerStateMap.Values | Where-Object { $_.status -in @("pending", "running") })
     if ($pendingOrRunning.Count -eq 0) {
@@ -227,17 +294,13 @@ while ($true) {
 
         $elapsedSec = ((Get-Date) - $wState.startTime).TotalSeconds
         $effectiveTimeoutSec = if ($TestTimeoutSeconds -gt 0) { $TestTimeoutSeconds } else { [double]($wConfig.timeout_minutes * 60) }
-        if ($elapsedSec -gt $effectiveTimeoutSec) {
-            # Worker timed out
-            try {
-                if (-not $proc.HasExited) {
-                    $proc.Kill()
-                }
-            } catch {}
+        $supervisorGraceSeconds = [Math]::Max(30, $HeartbeatSeconds * 2)
+        if ($elapsedSec -gt ($effectiveTimeoutSec + $supervisorGraceSeconds)) {
+            try { if (-not $proc.HasExited) { Stop-ProcessTree -ProcessId $proc.Id } } catch {}
             $wState.endTime = Get-Date
             $wState.durationSeconds = [int]($wState.endTime - $wState.startTime).TotalSeconds
             $wState.status = "timed-out"
-            $wState.exitCode = -1
+            $wState.exitCode = 124
             continue
         }
 
@@ -283,13 +346,7 @@ while ($true) {
 
             # Verify result.json keys
             $resKeys = Get-Member -InputObject $resObj -MemberType NoteProperty | Select-Object -ExpandProperty Name
-            $requiredResKeys = if ([int]$plan.schema_version -eq 3) {
-                @("status", "changed_files", "checks", "risks", "constraint_candidates", "constraint_updates", "token_usage")
-            } elseif ([int]$plan.schema_version -eq 2) {
-                @("status", "changed_files", "checks", "risks", "constraint_candidates", "constraint_updates")
-            } else {
-                @("status", "changed_files", "checks", "risks", "constraint_candidates")
-            }
+            $requiredResKeys = @("status", "changed_files", "checks", "risks", "constraint_candidates", "constraint_updates", "token_usage")
             $resKeysValid = $true
             if ($resKeys.Count -ne $requiredResKeys.Count) { $resKeysValid = $false }
             foreach ($rk in $requiredResKeys) {
@@ -342,10 +399,9 @@ while ($true) {
                 continue
             }
 
-            # Validate declared and actual constraint updates for schema versions 2 and 3.
+            # Validate declared and actual constraint updates.
             $reportedConstraintUpdates = @()
-            if ([int]$plan.schema_version -in @(2, 3)) {
-                $workerConstraintPaths = if ([int]$plan.schema_version -eq 3) { @($wConfig.resolved_constraint_paths) } else { @($wConfig.constraint_paths) }
+            $workerConstraintPaths = @($wConfig.resolved_constraint_paths)
                 $constraintUpdatesOk = $resObj.constraint_updates -is [Array]
                 $reportedConstraintPaths = @()
                 if ($constraintUpdatesOk) {
@@ -397,11 +453,9 @@ while ($true) {
                     $wState.status = "failed"
                     continue
                 }
-            }
 
-            # Validate authoritative or explicitly unavailable token usage for schema version 3.
+            # Validate authoritative or explicitly unavailable token usage.
             $validatedTokenUsage = $wState.tokenUsage
-            if ([int]$plan.schema_version -eq 3) {
                 $tokenUsageOk = $true
                 $tokenUsageKeys = @(Get-Member -InputObject $resObj.token_usage -MemberType NoteProperty | Select-Object -ExpandProperty Name)
                 $requiredTokenUsageKeys = @("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens", "source")
@@ -442,7 +496,6 @@ while ($true) {
                     total_tokens = $resObj.token_usage.total_tokens
                     source = $usageSource
                 }
-            }
 
             # Validate report.md
             if (-not (Test-Path -LiteralPath $repPath -PathType Leaf)) {
@@ -462,8 +515,7 @@ while ($true) {
             }
 
             $headingsOk = $true
-            $requiredHeadings = @("Outcome", "Deliverables", "Checks", "Risks", "Constraint Candidates", "Token Usage")
-            if ([int]$plan.schema_version -in @(2, 3)) { $requiredHeadings += "Constraint Updates" }
+            $requiredHeadings = @("Outcome", "Deliverables", "Checks", "Risks", "Constraint Candidates", "Constraint Updates", "Token Usage")
             foreach ($h in $requiredHeadings) {
                 $pattern = "(?im)^#{1,6}\s*" + [System.Text.RegularExpressions.Regex]::Escape($h) + "\s*$"
                 if ($repContent -notmatch $pattern) {
@@ -535,16 +587,11 @@ while ($true) {
             $cliLogPath = Join-Path $wDir "antigravity-cli.log"
             $relTaskPath = $wConfig.task_path
             $workerRunRelDir = "$runRelDir/workers/$wId"
-            $constraintInstruction = if ([int]$plan.schema_version -in @(2, 3)) {
-                $constraintPathsForPrompt = if ([int]$plan.schema_version -eq 3) { @($wConfig.resolved_constraint_paths) } else { @($wConfig.constraint_paths) }
-                $constraintList = @($constraintPathsForPrompt | ForEach-Object { [string]$_ }) -join ", "
-                "Before editing, read the ordered constraint chain: $constraintList. Later constraints may refine but never weaken earlier constraints. A module constraint may change only inside your write scope; update it before or with the governed code and report the change."
-            } else {
-                "Follow all applicable project instructions before editing."
-            }
-            $resultFields = if ([int]$plan.schema_version -eq 3) { "status, changed_files, checks, risks, constraint_candidates, constraint_updates, token_usage" } elseif ([int]$plan.schema_version -eq 2) { "status, changed_files, checks, risks, constraint_candidates, constraint_updates" } else { "status, changed_files, checks, risks, constraint_candidates" }
-            $constraintReportInstruction = if ([int]$plan.schema_version -in @(2, 3)) { ", Constraint Updates" } else { "" }
-            $tokenUsageInstruction = if ([int]$plan.schema_version -eq 3) { 'In result.json, token_usage must contain input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens, and source. Use source "client" only for authoritative client counts; otherwise use null counts and source "unavailable". Never infer counts from logs or file sizes.' } else { "" }
+            $constraintList = @($wConfig.resolved_constraint_paths | ForEach-Object { [string]$_ }) -join ", "
+            $constraintInstruction = "Before editing, read the ordered constraint chain: $constraintList. Later constraints may refine but never weaken earlier constraints. Update a module constraint before or with governed code and report the change."
+            $resultFields = "status, changed_files, checks, risks, constraint_candidates, constraint_updates, token_usage"
+            $constraintReportInstruction = ", Constraint Updates"
+            $tokenUsageInstruction = 'In result.json, token_usage must contain input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens, and source. Use source "client" only for authoritative client counts; otherwise use null counts and source "unavailable". Never infer counts from logs or file sizes.'
 
             $prompt = @"
 Act as the sole implementation worker for this project.
@@ -569,41 +616,34 @@ After both handoff files are fully written, exit the CLI process immediately.
                 "--add-dir", $resolvedRoot,
                 "--print", $prompt
             )
-            if ([int]$plan.schema_version -in @(2, 3)) {
-                $wState.constraintHashesAtStart = @{}
-                $constraintPathsAtStart = if ([int]$plan.schema_version -eq 3) { @($wConfig.resolved_constraint_paths) } else { @($wConfig.constraint_paths) }
-                foreach ($constraintPath in $constraintPathsAtStart) {
-                    $normalizedConstraintPath = ([string]$constraintPath).Replace("\", "/").Trim('/')
-                    $wState.constraintHashesAtStart[$normalizedConstraintPath] = Get-FileSha256 -filePath (Join-Path $resolvedRoot $normalizedConstraintPath)
-                }
+            if (-not [string]::IsNullOrWhiteSpace($AntigravityProjectId)) {
+                $workerArgs = @("--project", $AntigravityProjectId) + $workerArgs
+            }
+            $wState.constraintHashesAtStart = @{}
+            foreach ($constraintPath in @($wConfig.resolved_constraint_paths)) {
+                $normalizedConstraintPath = ([string]$constraintPath).Replace("\", "/").Trim('/')
+                $wState.constraintHashesAtStart[$normalizedConstraintPath] = Get-FileSha256 -filePath (Join-Path $resolvedRoot $normalizedConstraintPath)
             }
 
-            $isPs1Script = $agyPath.EndsWith(".ps1", [System.StringComparison]::OrdinalIgnoreCase)
+            $launchSpecPath = Join-Path $wDir "launch-spec.json"
+            $launchSpec = [ordered]@{
+                schema_version = 1
+                project_root = $resolvedRoot
+                worker_dir = $wDir
+                executable = $agyPath
+                arguments = $workerArgs
+                timeout_seconds = if ($TestTimeoutSeconds -gt 0) { $TestTimeoutSeconds } else { [double]($wConfig.timeout_minutes * 60) }
+                heartbeat_seconds = $HeartbeatSeconds
+            }
+            [System.IO.File]::WriteAllText($launchSpecPath, ($launchSpec | ConvertTo-Json -Depth 6 -Compress), $utf8NoBom)
 
+            $psExe = (Get-Command powershell.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
             $psi = New-Object System.Diagnostics.ProcessStartInfo
-            if ($isPs1Script) {
-                $psExe = (Get-Command powershell.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-                if (-not $psExe) { $psExe = "powershell.exe" }
-                $psi.FileName = $psExe
-                $combinedArgs = @("-ExecutionPolicy", "Bypass", "-File", $agyPath) + $workerArgs
-            } else {
-                $psi.FileName = $agyPath
-                $combinedArgs = $workerArgs
-            }
-
+            $psi.FileName = $psExe
             $psi.WorkingDirectory = $resolvedRoot
             $psi.UseShellExecute = $false
-
-            # Format arguments safely
-            $argStringList = foreach ($a in $combinedArgs) {
-                if ($a -match "\s|""") {
-                    '"' + $a.Replace('"', '\"') + '"'
-                } else {
-                    $a
-                }
-            }
-            $psi.Arguments = $argStringList -join " "
-
+            $psi.CreateNoWindow = $true
+            $psi.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $singleWorkerRunner + '" -LaunchSpecPath "' + $launchSpecPath + '"'
             $proc = [System.Diagnostics.Process]::Start($psi)
             $wState.process = $proc
             $wState.startTime = Get-Date
@@ -615,8 +655,28 @@ After both handoff files are fully written, exit the CLI process immediately.
 
     Start-Sleep -Milliseconds 500
 }
+} finally {
+    foreach ($activeState in @($workerStateMap.Values | Where-Object { $_.status -eq "running" })) {
+        try {
+            if ($null -ne $activeState.process -and -not $activeState.process.HasExited) {
+                Stop-ProcessTree -ProcessId $activeState.process.Id
+            }
+        } catch {}
+    }
+}
 
-# 8. Compute Aggregate Status and Terminal Summary
+# 8. Audit product changes and compute terminal summary
+$runProductSnapshotAfter = Get-ProductSnapshot
+$runProductChanges = @(Get-SnapshotChanges -Before $runProductSnapshotBefore -After $runProductSnapshotAfter)
+$reportedProductChanges = @($workerStateMap.Values | ForEach-Object { @($_.changedFiles) } | ForEach-Object { ([string]$_).Replace('\', '/').Trim('/') } | Sort-Object -Unique)
+$productAuditViolations = @($runProductChanges | Where-Object { $reportedProductChanges -notcontains $_ })
+$productAudit = [ordered]@{
+    roots = @($plan.resolved_allowed_roots)
+    changed_file_count = $runProductChanges.Count
+    violation_count = $productAuditViolations.Count
+    violations = $productAuditViolations
+}
+
 $totalElapsedSeconds = [int]((Get-Date) - $startTimeOverall).TotalSeconds
 
 $counts = [ordered]@{
@@ -644,6 +704,7 @@ foreach ($wState in $workerStateMap.Values) {
         duration_seconds = $wState.durationSeconds
         status = $wState.status
         exit_code = $wState.exitCode
+        diagnostics = @(Get-SafeWorkerDiagnostics -WorkerState $wState)
         changed_files = $wState.changedFiles
         constraint_updates = $wState.constraintUpdates
         token_usage = $wState.tokenUsage
@@ -654,18 +715,14 @@ foreach ($wState in $workerStateMap.Values) {
 }
 
 $aggregateResultStatus = "success"
-if ($counts.failed -gt 0 -or $counts.timed_out -gt 0 -or $counts.blocked -gt 0 -or $counts.skipped -gt 0) {
+if ($counts.failed -gt 0 -or $counts.timed_out -gt 0 -or $counts.blocked -gt 0 -or $counts.skipped -gt 0 -or $productAudit.violation_count -gt 0) {
     $aggregateResultStatus = "blocked"
 } elseif ($counts.partial -gt 0) {
     $aggregateResultStatus = "partial"
 }
 
 $planSha = Get-FileSha256 -filePath $resolvedPlanPath
-$projectManifestSha = if ([int]$plan.schema_version -eq 3) {
-    Get-FileSha256 -filePath (Join-Path $resolvedRoot ([string]$plan.resolved_project_manifest_path))
-} else {
-    $null
-}
+$projectManifestSha = Get-FileSha256 -filePath (Join-Path $resolvedRoot ([string]$plan.resolved_project_manifest_path))
 
 $aggregateTokenUsage = [ordered]@{
     known_workers = 0
@@ -703,6 +760,7 @@ $finalTerminalObject = [ordered]@{
     elapsed_seconds = $totalElapsedSeconds
     max_concurrency = $maxConcurrency
     actual_max_concurrency = $actualMaxConcurrency
+    product_audit = $productAudit
     worker_counts = $counts
     token_usage = $aggregateTokenUsage
     workers = $workerSummaries

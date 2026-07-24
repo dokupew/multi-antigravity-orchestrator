@@ -1,4 +1,4 @@
 interface:
-  display_name: "Multi-Antigravity Orchestrator"
-  short_description: "Run maintained Antigravity teams without polling"
-  default_prompt: "Use $multi-antigravity-orchestrator to maintain a PROJECT.json-governed multi-worker Antigravity project with module ownership, inherited constraints, isolated blocking or background runs, one-shot status checks, token accounting, and deterministic acceptance."
+  display_name: "多 Antigravity 编排器"
+  short_description: "按模块约束协调多个真实 Antigravity Worker"
+  default_prompt: "使用 $multi-antigravity-orchestrator 拆分模块任务，运行真实 Worker 并完成独立验收。"

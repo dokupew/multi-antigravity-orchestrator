@@ -54,42 +54,14 @@ function Write-IfMissing {
     $created.Add($RelativePath)
 }
 
-$projectConstraints = @'
-# Project Constraints
-
-## Architecture and layout
-- Keep application source in declared source roots, tests under `tests/`, maintained documentation under `docs/`, and generated deliverables under `output/`.
-- Keep plans, worker contracts, run logs, handoffs, and signals under `.codex/orchestration/`.
-
-## Shared interfaces
-- Record stable cross-module contracts here.
-
-## Quality gates
-- Record repository-wide build, test, security, and acceptance commands here.
-
-## Maintenance
-- Module `AGENTS.md` files may refine these rules but may not weaken them.
-- Keep one-off task instructions in worker contracts, not in persistent constraints.
-'@
-
-$moduleConstraints = @'
-# Module Constraints
-
-## Responsibility
-- Record what this module owns and explicitly does not own.
-
-## Public interface
-- Record APIs, file formats, events, or imports relied on by other modules.
-
-## Local conventions
-- Record non-obvious implementation and dependency rules.
-
-## Verification
-- Record the smallest deterministic checks required after a change.
-
-## Maintenance
-- Update this file when a durable invariant changes; do not add one-off task notes.
-'@
+$assetRoot = Join-Path (Split-Path $PSScriptRoot -Parent) "assets"
+$projectTemplatePath = Join-Path $assetRoot "project-AGENTS.md"
+$moduleTemplatePath = Join-Path $assetRoot "module-AGENTS.md"
+if (-not (Test-Path -LiteralPath $projectTemplatePath -PathType Leaf) -or -not (Test-Path -LiteralPath $moduleTemplatePath -PathType Leaf)) {
+    throw "Project governance templates are missing."
+}
+$projectConstraints = [System.IO.File]::ReadAllText($projectTemplatePath, [System.Text.Encoding]::UTF8)
+$moduleConstraints = [System.IO.File]::ReadAllText($moduleTemplatePath, [System.Text.Encoding]::UTF8)
 
 Write-IfMissing -Path (Join-Path $resolvedRoot "AGENTS.md") -RelativePath "AGENTS.md" -Content $projectConstraints
 
