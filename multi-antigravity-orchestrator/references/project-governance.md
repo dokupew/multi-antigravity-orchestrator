@@ -33,7 +33,7 @@
 }
 ```
 
-- `allowed_roots` 只包含长期产品和文档目录，不包含项目根、`.codex/`、`specs/` 或 `.orchestrator/`。
+- 初始化器默认 `allowed_roots` 严格为 `src/`、`tests/`、`docs/`。它只包含长期产品和文档目录，不包含项目根、`.codex/`、`specs/`、`.orchestrator/` 或默认生成物目录；确属产品交付物的额外根由项目维护者显式加入。
 - 模块写入根互不重叠；每个模块约束位于自己的写入根内。
 - 普通 Worker 不得修改 `PROJECT.json` 和根 `AGENTS.md`。
 - Worker 可修改自己的模块约束，但约束文件必须位于其 `write_scope`，并同时出现在 `changed_files` 与 `constraint_updates`。
@@ -47,4 +47,5 @@
 - 源码、测试和文档进入登记的模块根。
 - 计划与 Worker 契约进入 `.codex/orchestration/<task>/`。
 - 每次运行只写 `.codex/orchestration/<task>/runs/<run-id>/`。
+- 每个 run 的完整文件级审计写入 `change-manifest.json`；聚合终态只引用它，不复制完整差异。
 - 不在项目根散落报告、临时日志和生成脚本。

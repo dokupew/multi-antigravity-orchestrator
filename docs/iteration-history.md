@@ -478,3 +478,56 @@ v2.0 之后继续迭代出的实验版把环境问题逐次吸收到 Skill 内�
 
 - 本轮是 Phase 1 数据模型、验证、补偿和预览适配基础；物理 GDS 生成、规范化几何对比和签名基线仍属于 Phase 2。
 - Host 预检仍不从 Markdown 推断命令；这是刻意保留的简化边界。Windows 契约维护者必须保持合同命令与精确 allow 规则逐字一致。
+
+## v1.1.0：合同命令预检与差异审计
+
+### 上一版本的问题
+
+1. Host 预检只确认存在窄 `command(...)` 规则，没有逐条比对 Worker 合同命令。真实项目因此出现 `tests/backend` 与 `tests\backend` 不一致、部分命令未授权时仍启动 Worker的无效消耗。
+2. `checks` 可以是任意字符串数组，Runner 无法确认 Worker 是否执行了全部合同命令、是否报告合同外命令或是否以非零退出码宣称成功。
+3. 产品审计只返回数量和违规路径，Codex 容易为确认改动而重读完整文件。
+4. 初始化器默认加入 `output/`，与治理文档的 `src/`、`tests/`、`docs/` 不一致。
+5. 成功后的 Skill 指令没有明确限制复核范围和根质量门次数。
+
+### 本版本约束
+
+- 保持 schema-v3，不向 `PLAN.json` 增加命令字段。
+- Worker Markdown 合同必须有唯一 `## Verification` 小节；小节内恰好一个 `powershell` fenced block，允许块外说明文字以兼容 v1.0.0 合同。
+- 合同命令只作为内存派生数据用于 Host 权限预检和 handoff 审计，Supervisor 永不执行它们。
+- Host 模式逐条要求精确 `command(<contract text>)` allow 规则，缺失时在创建 run 目录前返回 `contract-command-permission-missing`。
+- `checks` 每项严格使用 `command`、`exit_code`、`result`、`declared`；成功 Worker 必须完整覆盖合同命令且全部通过。
+- 每个 run 写独立 `change-manifest.json`；Codex 成功后只读 handoff、变更清单和 diff，并统一执行一次根质量门。
+- 不增加 Hook、权限编辑、客户端私有会话读取、命令代理或后台轮询。
+
+### 本版本实现
+
+- `validate_multi_plan.ps1` 解析 Verification block，拒绝重复标题/代码块、空块、重复命令、续行、分号串联和动态环境变量，并添加 `resolved_verification_commands`。
+- `run_multi_antigravity.ps1` 在创建 run 目录前逐字比对全部合同命令和 Host allow 规则。
+- Runner 验证结构化 `checks`，拒绝缺字段、未声明、重复、非零成功和覆盖不全。
+- 产品快照改为生成 added/modified/deleted 记录，保存前后 SHA-256、Worker 归属、报告状态和违规原因；聚合终态只引用清单路径。
+- `initialize_multi_project.ps1` 默认 `allowed_roots` 改为 `src/`、`tests/`、`docs/`。
+- `SKILL.md` 明确一次差异复核和一次根质量门；`agents/openai.yaml` 同步命令预检与差异审计描述。
+
+### 自动验证
+
+- 单 Worker 测试：4/4 通过。
+- 多 Worker 测试：18/18 通过，新增覆盖：合同命令未授权、路径分隔符差异、部分授权、危险权限、Verification 语法、结构化 checks、诊断脱敏、三类文件状态与初始化器治理一致性。
+- 所有 PowerShell 文件 AST 解析通过。
+- Skill Creator `quick_validate.py` 通过。
+- 主 Runner 891 行、单 Worker Runner 169 行、`SKILL.md` 75 行，满足复杂度预算。
+- 源码与安装版16个文件逐文件 SHA-256 一致。
+
+### 真实前向测试
+
+- 首次只读预检发现 v1.0.0 合同在 Verification 标题与代码块之间存在说明文字；Runner 在创建 run 前停止，未启动 Worker。协议随后调整为允许块外说明文字，同时保持小节内唯一代码块。
+- 成功 run：`20260724T061908563Z-2971c1aa`。
+- 真实 Antigravity：3 success / 0 failed / 0 skipped，耗时294秒，Windows Host模式。
+- 6条合同命令全部生成并通过结构化 checks 审计；无合同外命令。
+- `change-manifest.json` 正确记录0个产品改动，产品审计0违规。
+- Codex 未复读源码，只统一执行一次根质量门：50 pytest通过、旧版 smoke 16/16、环境检查和 `pip check` 通过。
+- 三个 Worker Token 仍为客户端未提供的 `unavailable`，未估算。
+
+### 留给 v1.2.0
+
+- `-RetryFromRun`、失败节点选择和成功上游哈希复用尚未实现。
+- 当前客户端没有进程级命令白名单接口；v1.1.0 验证合同、精确权限和结构化 handoff，但不宣称能阻止 Agent 在运行时尝试一个未授权命令。

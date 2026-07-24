@@ -44,7 +44,7 @@ Codex 负责任务拆分、项目约束和最终判断；真实 Antigravity Work
 
 - Implementer 必须有独立写入范围；Acceptor 必须依赖其覆盖的 Implementer，可写独立验收模块，但不得修改实现模块。
 - 无依赖且写入范围不重叠的 Worker 才能并发，最大并发数为 3。
-- Worker 契约写清目标、禁止修改项、模块边界、测试、handoff 和停止条件。
+- Worker 契约写清目标、禁止修改项、模块边界、handoff 和停止条件，并包含唯一 `## Verification` 与单行 PowerShell 命令代码块；格式详见[运行协议](references/protocol.md)。
 - Worker 先读取派生约束链；修改自己的模块约束时必须在 handoff 中报告。
 
 ## 3. 保持一个阻塞句柄
@@ -58,6 +58,8 @@ $runner = Join-Path $env:USERPROFILE ".codex/skills/multi-antigravity-orchestrat
 
 Windows 默认沙箱反复返回 `escalate_admin()` 且用户明确授权改变执行策略时，先按[运行协议](references/protocol.md)检查实际 CLI 权限，再显式传入 `-AllowWindowsHostCommands`。该模式只省略 `--sandbox`，拒绝通配、沙箱外、管理员升级和 `always-proceed` 权限；不要把它设为默认值。
 
+Host 模式会在创建 run 目录前逐条检查合同命令是否有精确 allow 规则。预检失败时只修订合同或请用户配置缺失的精确规则；不要启动 Worker，也不要自动编辑权限。
+
 长任务与短任务使用同一个 Runner。工具返回原生继续句柄时，只等待该句柄；不得启动后台副本、轮询状态文件、重连会话或检查活跃 Worker 的日志。
 
 ## 4. 权限边界
@@ -68,6 +70,6 @@ Windows 默认沙箱反复返回 `escalate_admin()` 且用户明确授权改变�
 
 ## 5. 根据聚合结果决策
 
-- `success`：检查改动、约束更新、产品审计和 Token 已知/未知计数，再运行根 `AGENTS.md` 的最终质量门。
+- `success`：先读聚合终态、Worker handoff 和 `change-manifest.json`，只检查变更文件的 diff，然后统一运行一次根 `AGENTS.md` 最终质量门。只有报告、diff、审计或测试互相矛盾时才展开完整文件。
 - `partial` 或 `blocked`：只读取聚合报告和被点名的失败证据；修订相关 Worker 契约后创建新 run。
 - 不从原始认证、权限或 CLI 日志推断 Token；未知值保持 `unavailable`。
